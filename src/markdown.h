@@ -3,25 +3,68 @@ struct MarkdownDocument {
     LRESULT doc{};
     bool dirty=true,active=false;
     unsigned options=0;
-    LRESULT firstHeader=-1;
-    int firstLevel=0;
+    std::vector<std::pair<LRESULT,int>> foldHeaders;
 };
 static std::map<LRESULT,MarkdownDocument> markdownDocuments;
 
-static void identifyMarkdown(View& v,LRESULT doc) {
+static size_t foldWhitespaceBytes(std::string_view text,size_t position) {
+    if(position>=text.size()) return 0;
+    const auto first=static_cast<unsigned char>(text[position]);
+    if(first==' ' || first=='\t' || first=='\v' || first=='\f' || first=='\r' || first=='\n') return 1;
+    if(first==0xC2 && position+1<text.size() && static_cast<unsigned char>(text[position+1])==0xA0) return 2;
+    if(first==0xE1 && position+2<text.size() &&
+        static_cast<unsigned char>(text[position+1])==0x9A && static_cast<unsigned char>(text[position+2])==0x80) return 3;
+    if(first==0xE2 && position+2<text.size() && static_cast<unsigned char>(text[position+1])==0x80) {
+        const auto third=static_cast<unsigned char>(text[position+2]);
+        if((third>=0x80 && third<=0x8A) || third==0xA8 || third==0xA9 || third==0xAF) return 3;
+    }
+    if(first==0xE2 && position+2<text.size() &&
+        static_cast<unsigned char>(text[position+1])==0x81 && static_cast<unsigned char>(text[position+2])==0x9F) return 3;
+    if(first==0xE3 && position+2<text.size() &&
+        static_cast<unsigned char>(text[position+1])==0x80 && static_cast<unsigned char>(text[position+2])==0x80) return 3;
+    return 0;
+}
+
+static bool foldBlankLine(std::string_view text) {
+    for(size_t position=0;position<text.size();) {
+        const auto bytes=foldWhitespaceBytes(text,position);
+        if(!bytes) return false;
+        position+=bytes;
+    }
+    return true;
+}
+
+// Keep trailing blank runs outside the preceding fold section. Interior blank
+// lines retain their level so the fold hierarchy remains continuous.
+static void preserveTrailingBlankLines(const std::vector<std::string>& lines,std::vector<int>& levels) {
+    for(size_t start=0;start<lines.size();) {
+        if(!foldBlankLine(lines[start])) {++start;continue;}
+        size_t end=start+1;
+        while(end<lines.size() && foldBlankLine(lines[end])) ++end;
+        size_t next=end;
+        const int previousLevel=start?levels[start-1]&0x0fff:0x400;
+        const int nextLevel=next<lines.size()?levels[next]&0x0fff:0x400;
+        if(next==lines.size() || nextLevel<previousLevel)
+            for(size_t line=start;line<end;++line) levels[line]=nextLevel;
+        start=end;
+    }
+}
+
+static void identifyFoldableFile(View& v,LRESULT doc) {
     const auto now=GetTickCount64();
     if(v.markdownDoc==doc && now-v.markdownPathChecked<250) return;
     constexpr UINT nppMessage=WM_USER+1000;
     const int pane=v.window==npp.second?1:0;
     const auto index=send(npp.npp,nppMessage+23,0,pane);
     if(index<0) {
-        if(v.markdownDoc!=doc) {v.markdownBuffer=0;v.markdownFile=false;}
+        if(v.markdownDoc!=doc) {v.markdownBuffer=0;v.markdownFile=false;v.textFile=false;}
         return; // Keep cached identity for a temporarily hidden view.
     }
     v.markdownDoc=doc;
     v.markdownPathChecked=now;
     v.markdownBuffer=send(npp.npp,nppMessage+59,index,pane);
     v.markdownFile=false;
+    v.textFile=false;
     if(!v.markdownBuffer) return;
     const auto length=send(npp.npp,nppMessage+58,v.markdownBuffer);
     if(length<=0 || length>32767) return;
@@ -29,8 +72,10 @@ static void identifyMarkdown(View& v,LRESULT doc) {
     if(send(npp.npp,nppMessage+58,v.markdownBuffer,reinterpret_cast<LPARAM>(path.data()))<0) return;
     path.resize(static_cast<size_t>(length));
     const auto dot=path.find_last_of(L".\\/");
-    if(dot!=std::wstring::npos)
+    if(dot!=std::wstring::npos) {
         v.markdownFile=_wcsicmp(path.c_str()+dot,L".md")==0 || _wcsicmp(path.c_str()+dot,L".markdown")==0;
+        v.textFile=_wcsicmp(path.c_str()+dot,L".txt")==0;
+    }
 }
 
 struct MarkdownScanner {
@@ -193,16 +238,74 @@ static void markdownLevels(const std::vector<std::string>& lines,std::vector<int
         }
         i=end+1;
     }
+    preserveTrailingBlankLines(lines,levels);
+}
+
+static void indentedTextLevels(const std::vector<std::string>& lines,std::vector<int>& levels,int tabWidth) {
+    const auto count=lines.size();
+    std::vector<int> indentation(count);
+    std::vector<bool> blank(count);
+    std::vector<size_t> nextContent(count,count);
+    for(size_t line=0;line<count;++line) {
+        int column=0;
+        size_t position=0;
+        while(position<lines[line].size()) {
+            if(lines[line][position]==' ') {
+                ++column;
+                ++position;
+            } else if(lines[line][position]=='\t') {
+                column+=tabWidth-column%tabWidth;
+                ++position;
+            } else {
+                const auto bytes=foldWhitespaceBytes(lines[line],position);
+                if(!bytes) break;
+                const bool ideographic=bytes==3 && static_cast<unsigned char>(lines[line][position])==0xE3;
+                column+=ideographic?2:1;
+                position+=bytes;
+            }
+        }
+        indentation[line]=column;
+        blank[line]=position==lines[line].size();
+    }
+    size_t next=count;
+    for(size_t line=count;line>0;--line) {
+        nextContent[line-1]=next;
+        if(!blank[line-1]) next=line-1;
+    }
+
+    std::vector<int> headers;
+    for(size_t line=0;line<count;++line) {
+        if(blank[line]) {
+            levels[line]=0x400+static_cast<int>(headers.size());
+            continue;
+        }
+        while(!headers.empty() && indentation[line]<=headers.back()) headers.pop_back();
+        const int level=0x400+static_cast<int>(headers.size());
+        levels[line]=level;
+        const auto nextLine=nextContent[line];
+        if(nextLine<count && indentation[nextLine]>indentation[line]) {
+            levels[line]|=0x2000;
+            headers.push_back(indentation[line]);
+        }
+    }
+    preserveTrailingBlankLines(lines,levels);
 }
 
 static void refreshMarkdownFolds(View& v) {
     const auto w=v.window;
     const auto doc=send(w,sci::GetDocPointer);
-    identifyMarkdown(v,doc);
+    identifyFoldableFile(v,doc);
     const auto lexer=static_cast<int>(send(w,sci::GetLexer));
-    const unsigned options=(markdownFolding?1U:0U)|(markdownBlocks?2U:0U);
-    const bool active=enabled && options && v.markdownFile && !foldtail::supported(lexer);
+    const unsigned options=(markdownFolding?1U:0U)|(markdownBlocks?2U:0U)|(textFolding?4U:0U);
+    const bool plainTextLexer=lexer==1; // SCLEX_NULL, used by Notepad++'s Normal text file mode.
+    const bool textFile=textFolding && (v.textFile || (plainTextLexer && !v.markdownFile)) &&
+        !foldtail::supported(lexer);
+    const bool markdownFile=v.markdownFile && (markdownFolding || markdownBlocks) && !foldtail::supported(lexer);
+    const bool active=enabled && (textFile || markdownFile);
     v.markdownActive=active;
+    // Preserve the host's margin settings for lexers with native folding.
+    const bool customFoldMargin=enabled && (textFile || markdownFile);
+    updateTextFoldMargin(v,customFoldMargin);
     if(!v.markdownBuffer) return;
     auto it=markdownDocuments.find(v.markdownBuffer);
     if(it==markdownDocuments.end()) {
@@ -210,17 +313,17 @@ static void refreshMarkdownFolds(View& v) {
         it=markdownDocuments.emplace(v.markdownBuffer,MarkdownDocument{}).first;
     }
     auto& saved=it->second;
-    if(saved.doc!=doc) saved={doc,true,false};
-    // The host can reset the first fold level during opening or lexer setup.
-    // Check the first header even when no text modification was reported.
-    const bool firstChanged=active && saved.firstHeader>=0 &&
-        send(w,sci::GetFoldLevel,saved.firstHeader)!=saved.firstLevel;
-    if(!saved.dirty && saved.active==active && saved.options==options && !firstChanged) return;
+    if(saved.doc!=doc) saved={doc,true,false,0,{}};
+    // Notepad++ can reset some fold levels during buffer activation while
+    // leaving the first header intact, so validate every header we assigned.
+    const bool headersChanged=active && std::any_of(saved.foldHeaders.begin(),saved.foldHeaders.end(),[&](const auto& header) {
+        return send(w,sci::GetFoldLevel,header.first)!=header.second;
+    });
+    if(!saved.dirty && saved.active==active && saved.options==options && !headersChanged) return;
     if(!active && !saved.active) return;
 
     const auto count=send(w,sci::GetLineCount);
     std::vector<int> levels(static_cast<size_t>(count),0x400);
-    LRESULT firstHeader=-1;
     if(active) {
         std::vector<std::string> lines;
         lines.reserve(static_cast<size_t>(count));
@@ -229,13 +332,20 @@ static void refreshMarkdownFolds(View& v) {
             if(line==0 && raw.compare(0,3,"\xEF\xBB\xBF")==0) raw.erase(0,3);
             lines.push_back(std::move(raw));
         }
-        markdownLevels(lines,levels);
+        if(textFile) {
+            const auto tabWidth=std::max<LRESULT>(1,send(w,2121)); // SCI_GETTABWIDTH
+            indentedTextLevels(lines,levels,static_cast<int>(tabWidth));
+        } else {
+            markdownLevels(lines,levels);
+        }
         for(LRESULT line=0;line<count;++line) {
+            // Plain-text folds use only the documented fold level and flags,
+            // matching Lexilla lexers such as GEDCOM's level-based Fold().
+            if(textFile) continue;
             const auto current=levels[line]&0xfff;
             const auto next=line+1<count?levels[line+1]&0xfff:current;
             if(next<=current) levels[line]&=~0x2000;
             levels[line]|=next<<16;
-            if(firstHeader<0 && (levels[line]&0x2000)) firstHeader=line;
         }
     }
     bool changed=!active;
@@ -268,6 +378,9 @@ static void refreshMarkdownFolds(View& v) {
         }
     }
     saved.active=active;saved.dirty=false;saved.options=options;
-    saved.firstHeader=firstHeader;
-    saved.firstLevel=firstHeader>=0?levels[firstHeader]:0;
+    saved.foldHeaders.clear();
+    if(active) for(LRESULT line=0;line<count;++line)
+        if(levels[line]&0x2000) saved.foldHeaders.emplace_back(line,levels[line]);
+    // NPP can reset the Normal Text margin while processing fold changes.
+    updateTextFoldMargin(v,customFoldMargin);
 }

@@ -140,6 +140,7 @@ static HtmlInfo htmlInfo(HWND w,LRESULT header,LRESULT last,const std::string& t
     }
     return {};
 }
+static void invalidateVacatedPreview(HWND window,const RECT& oldRect,const RECT* newRect=nullptr);
 static void update(View& v,bool includeHidden=false) {
     if(v.busy || applyingCss) return;
     const auto document=send(v.window,sci::GetDocPointer);
@@ -164,8 +165,8 @@ static void update(View& v,bool includeHidden=false) {
     const auto total=send(w,sci::GetLineCount);
     const auto lexer=static_cast<int>(send(w,sci::GetLexer));
     const auto cp=static_cast<UINT>(send(w,2137)); // SCI_GETCODEPAGE
-    const bool markdown=v.markdownActive;
-    if(markdown || foldtail::supported(lexer)) for(LRESULT i=0;i<count;++i) {
+    const bool indentFold=v.markdownActive;
+    if(indentFold || foldtail::supported(lexer)) for(LRESULT i=0;i<count;++i) {
         const auto line=send(w,sci::DocLineFromVisible,first+i);
         if(line<0 || line>=total) break;
         if(next.count(line) || !(send(w,sci::GetFoldLevel,line)&0x2000) || send(w,sci::GetFoldExpanded,line)) continue;
@@ -185,7 +186,7 @@ static void update(View& v,bool includeHidden=false) {
         const bool cssCode=firstNonSpace!=std::string::npos && syntaxStyle(w,pos+firstNonSpace,foldtail::htmlCss)!=0;
         const auto codeLexer=cssCode?foldtail::htmlCss:phpCode?69:jsCode?foldtail::htmlJavaScript:
             aspJsCode?foldtail::htmlAspJavaScript:lexer;
-        const bool isIndentBased=markdown || lexer==2 || lexer==48; // No closing suffix.
+        const bool isIndentBased=indentFold || lexer==2 || lexer==48; // No closing suffix.
         const bool isHtml=(lexer==4 || lexer==5) && !phpCode && !jsCode && !aspJsCode && !cssCode;
         const auto html=isHtml?htmlInfo(w,line,last,firstText,lexer==5):HtmlInfo{};
         if(isHtml && html.cut<0) continue;
@@ -194,7 +195,7 @@ static void update(View& v,bool includeHidden=false) {
         const auto tail=isIndentBased?TailInfo{"",readLine(w,last)}:commentPos>=0 || isHtml?TailInfo{}:label(w,line,codeLexer);
         auto suffix=isHtml?html.suffix:commentPos>=0?std::string("*/"):tail.suffix;
         if(suffix.empty() && !isIndentBased) continue;
-        const bool commentBlock=markdown || commentPos>=0 || (isHtml && html.suffix=="-->");
+        const bool commentBlock=(indentFold && v.markdownFile) || commentPos>=0 || (isHtml && html.suffix=="-->");
         const auto firstComment=commentBlock?TrailingComment{}:trailingComment(w,line,codeLexer,isIndentBased?pos:cut);
         const auto endLine=isHtml?html.endLine:isIndentBased?last:tail.line;
         const auto lastComment=commentBlock?TrailingComment{}:trailingComment(w,endLine,codeLexer,0);
@@ -216,7 +217,7 @@ static void update(View& v,bool includeHidden=false) {
         visual.y=static_cast<int>(send(w,2165,0,cut));
         visual.height=static_cast<int>(send(w,2279,line)); // SCI_TEXTHEIGHT
         visual.style=static_cast<int>(send(w,sci::GetStyleAt,cut>pos?cut-1:pos));
-        visual.verticalMarker=markdown;
+        visual.verticalMarker=indentFold && v.markdownFile;
         constexpr int markerBaseSize=1200; // 12 pt, in hundredths of a point.
         const auto fontSize=displayFontSize(w,visual.style);
         if(fontSize>markerBaseSize) {
@@ -253,9 +254,9 @@ static void update(View& v,bool includeHidden=false) {
         if(!next.count(it->first)) {
             if(it->second.visible) {
                 auto ti=tool(v,it->first);send(v.tooltip,TTM_DELTOOLW,0,reinterpret_cast<LPARAM>(&ti));
+                invalidateVacatedPreview(w,it->second.mask);
                 it->second.visible=false;
                 if(it->second.cache && it->second.cache->overlay) ShowWindow(it->second.cache->overlay,SW_HIDE);
-                // Hiding the child invalidates the exposed parent area itself.
             }
             if(it->first>=total || send(w,sci::GetFoldExpanded,it->first)) it=v.visuals.erase(it);
             else ++it;
@@ -275,6 +276,8 @@ static void update(View& v,bool includeHidden=false) {
         const bool sameTip=!added && old->second.tip==entry.second.tip;
         const bool samePosition=!added && sameRect(old->second.mask,entry.second.mask) &&
             sameRect(old->second.dots,entry.second.dots);
+        if(wasVisible && !samePosition)
+            invalidateVacatedPreview(w,old->second.mask,&entry.second.mask);
         if(wasVisible && sameImage && sameTip && samePosition &&
             old->second.selectionTrigger==entry.second.selectionTrigger && old->second.blockEnd==entry.second.blockEnd) continue;
         if(!added && sameImage && sameTip) {
@@ -331,6 +334,23 @@ static LRESULT CALLBACK previewWindowProc(HWND window,UINT message,WPARAM a,LPAR
         EndPaint(window,&paint);return 0;
     }
     return DefWindowProcW(window,message,a,b);
+}
+static void invalidateVacatedPreview(HWND window,const RECT& oldRect,const RECT* newRect) {
+    RECT exposed=oldRect;
+    if(newRect && oldRect.left==newRect->left && oldRect.right==newRect->right &&
+        oldRect.bottom-oldRect.top==newRect->bottom-newRect->top) {
+        if(newRect->top>oldRect.top && newRect->top<oldRect.bottom)
+            exposed.bottom=newRect->top;
+        else if(newRect->top<oldRect.top && newRect->bottom>oldRect.top)
+            exposed.top=newRect->bottom;
+        else if(newRect->top>=oldRect.bottom || newRect->bottom<=oldRect.top) {
+            // The old and new preview rows do not overlap; repaint the old row.
+        } else {
+            return;
+        }
+    }
+    if(exposed.right>exposed.left && exposed.bottom>exposed.top)
+        InvalidateRect(window,&exposed,FALSE);
 }
 static void paintVisuals(View& v) {
     if(!enabled || v.visuals.empty() || send(v.window,sci::GetDocPointer)!=v.doc) return;

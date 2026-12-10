@@ -18,6 +18,24 @@
 
 // Minimal, public Notepad++ plugin ABI. No SDK binaries required.
 struct NppData { HWND npp, main, second; };
+struct ScintillaNotification {
+    NMHDR header;
+    LRESULT position;
+    int ch,modifiers,modificationType;
+    const char* text;
+    LRESULT length,linesAdded;
+    UINT message;
+    WPARAM wParam;
+    LPARAM lParam;
+    LRESULT line;
+    int foldLevelNow,foldLevelPrev,margin,listType,x,y,token;
+    LRESULT annotationLinesAdded;
+    int updated;
+};
+namespace sciNotify {
+enum : UINT { UpdateUI=2007, Modified=2008 };
+enum : int { ChangeFold=0x8, UpdateVScroll=0x4, UpdateHScroll=0x8 };
+}
 struct ShortcutKey { bool ctrl, alt, shift; UCHAR key; };
 struct FuncItem {
     wchar_t name[64]; void (__cdecl *command)(); int id;
@@ -28,6 +46,8 @@ enum : UINT {
     GetStyleAt=2010, GetLine=2153, GetLineCount=2154, PositionFromLine=2167,
     LineLength=2350, GetLexer=4002, GetLastChild=2224, GetLineVisible=2228,
     GetFoldExpanded=2230, ToggleFold=2231, GetFoldLevel=2223,
+    SetMarginWidthN=2242, GetMarginWidthN=2243,
+    SetMarginMaskN=2244, GetMarginMaskN=2245,
     GetFirstVisibleLine=2152, LinesOnScreen=2370, DocLineFromVisible=2221,
     ToggleFoldShowText=2700, FoldDisplayTextSetStyle=2701,
     FoldDisplayTextGetStyle=2707, GetDocPointer=2357
@@ -40,6 +60,7 @@ static bool showLastComment = false;
 static bool cssFolding = true;
 static bool markdownFolding = false;
 static bool markdownBlocks = false;
+static bool textFolding = false;
 static bool customLineSpacing = false;
 static int extraAscent = 0,extraDescent = 0;
 struct PreviewBitmap {
@@ -69,6 +90,7 @@ struct Visual {
 struct View {
     HWND window{};
     UINT_PTR timer{};
+    UINT_PTR redrawTimer{};
     LRESULT doc{};
     int originalStyle{};
     bool busy{};
@@ -76,9 +98,13 @@ struct View {
     bool presentationActive{};
     bool settingFoldFlags{};
     bool addedClipChildren{};
-    bool markdownFile{},markdownActive{};
+    bool markdownFile{},textFile{},markdownActive{};
+    bool redrawPending{};
     LRESULT markdownDoc{},markdownBuffer{};
     ULONGLONG markdownPathChecked{};
+    bool textFoldMarginCaptured{};
+    LRESULT originalTextFoldMarginWidth{};
+    LRESULT originalTextFoldMarginMask{};
     bool spacingCaptured{},settingSpacing{};
     int originalAscent{},originalDescent{};
     WPARAM originalFoldFlags=16; // Notepad++ default: line after contracted fold.
@@ -92,6 +118,40 @@ struct View {
 static View views[2];
 static LRESULT send(HWND w, UINT m, WPARAM a=0, LPARAM b=0) {
     return SendMessage(w,m,a,b);
+}
+static int textFoldMarginWidth(HWND w) {
+    using GetDpiForWindowFn=UINT (WINAPI*)(HWND);
+    const auto user32=GetModuleHandleW(L"user32.dll");
+    const auto address=user32?GetProcAddress(user32,"GetDpiForWindow"):nullptr;
+    GetDpiForWindowFn getDpi{};
+    static_assert(sizeof(getDpi)==sizeof(address));
+    std::memcpy(&getDpi,&address,sizeof(getDpi));
+    const auto dpi=getDpi?static_cast<int>(getDpi(w)):96;
+    return MulDiv(14,dpi,96);
+}
+static void updateTextFoldMargin(View& v,bool needed) {
+    constexpr WPARAM foldMargin=3; // Notepad++ 8.9.8.1+: line number=0, symbols=1, history=2, folding=3.
+    const auto folderMask=static_cast<LRESULT>(static_cast<LONG>(0xFE000000u));
+    const auto width=send(v.window,sci::GetMarginWidthN,foldMargin);
+    const auto mask=send(v.window,sci::GetMarginMaskN,foldMargin);
+    if(needed) {
+        if(!v.textFoldMarginCaptured) {
+            v.originalTextFoldMarginWidth=width;
+            v.originalTextFoldMarginMask=mask;
+            v.textFoldMarginCaptured=true;
+        }
+        const auto desiredWidth=textFoldMarginWidth(v.window);
+        if(width!=desiredWidth)
+            send(v.window,sci::SetMarginWidthN,foldMargin,desiredWidth);
+        if(static_cast<DWORD>(mask)!=0xFE000000u)
+            send(v.window,sci::SetMarginMaskN,foldMargin,folderMask);
+    } else if(v.textFoldMarginCaptured) {
+        if(width==textFoldMarginWidth(v.window))
+            send(v.window,sci::SetMarginWidthN,foldMargin,v.originalTextFoldMarginWidth);
+        if(static_cast<DWORD>(mask)==0xFE000000u)
+            send(v.window,sci::SetMarginMaskN,foldMargin,v.originalTextFoldMarginMask);
+        v.textFoldMarginCaptured=false;
+    }
 }
 static void applyLineSpacing(View& v) {
     const bool active=enabled && customLineSpacing;
@@ -174,6 +234,26 @@ static TailInfo label(HWND w, LRESULT header,int lexer) {
     return {};
 }
 #include "visual.h"
+static constexpr UINT_PTR redrawTimerId=0x46545343;
+static void schedulePreviewRedraw(View& v) {
+    if(!IsWindow(v.window)) return;
+    if(!v.redrawPending) {
+        v.redrawPending=true;
+        send(v.tooltip,TTM_POP);
+        for(auto& entry:v.visuals) {
+            auto& visual=entry.second;
+            if(!visual.visible) continue;
+            auto ti=tool(v,entry.first);
+            send(v.tooltip,TTM_DELTOOLW,0,reinterpret_cast<LPARAM>(&ti));
+            if(visual.cache && visual.cache->overlay) ShowWindow(visual.cache->overlay,SW_HIDE);
+            InvalidateRect(v.window,&visual.mask,FALSE);
+            visual.visible=false;
+        }
+    }
+    if(v.redrawTimer) KillTimer(v.window,v.redrawTimer);
+    v.redrawTimer=SetTimer(v.window,redrawTimerId,70,nullptr);
+    if(!v.redrawTimer) v.redrawPending=false;
+}
 static void extendFoldSelection(View& v) {
     if(!enabled || send(v.window,2570)!=1 || send(v.window,2423)!=0) return; // Single stream selection only.
     auto anchor=send(v.window,2009), caret=send(v.window,2008);
@@ -247,7 +327,7 @@ static LRESULT CALLBACK subclass(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,D
     if(msg==WM_PAINT) {
         // Place child overlays before Scintilla paints, so its clipping region
         // already excludes their new positions after a scroll.
-        if(!v.preparingPaint) {
+        if(!v.preparingPaint && !v.redrawPending) {
             v.preparingPaint=true;
             try { update(v); paintVisuals(v); } catch (...) { v.busy=false; }
             v.preparingPaint=false;
@@ -259,16 +339,16 @@ static LRESULT CALLBACK subclass(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,D
     const bool shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
     if(enabled && msg==WM_KEYDOWN && !control && !alt &&
         (a==VK_LEFT || a==VK_RIGHT || a==VK_UP || a==VK_DOWN || a==VK_HOME || a==VK_END)) {
-        try {
+        try { if(!v.redrawPending) {
             update(v);
             if(!shift && navigateFold(v,a)) {paintVisuals(v);return 0;}
-        } catch (...) {v.busy=false;}
+        }} catch (...) {v.busy=false;}
         auto result=DefSubclassProc(w,msg,a,b);
-        try {
+        try { if(!v.redrawPending) {
             update(v);
             if(shift) extendFoldSelection(v);else clampFoldCaret(v);
             paintVisuals(v);
-        } catch (...) {v.busy=false;}
+        }} catch (...) {v.busy=false;}
         return result;
     }
     if(enabled && (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONUP)) {
@@ -322,14 +402,24 @@ static LRESULT CALLBACK subclass(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,D
         if(!v.settingFoldFlags) v.originalFoldFlags=a;
         if(enabled && (v.markdownActive || foldtail::supported(static_cast<int>(send(w,sci::GetLexer))))) a=0;
     }
+    if(msg==WM_TIMER && a==v.redrawTimer) {
+        KillTimer(w,v.redrawTimer);v.redrawTimer=0;
+        if(v.redrawPending) {
+            v.redrawPending=false;
+            try { update(v);paintVisuals(v); } catch (...) {v.busy=false;}
+        }
+        return 0;
+    }
     if(msg==WM_TIMER && a==v.timer) {
         // Never let allocation failures escape a Windows callback.
-        try { update(v); } catch (...) { v.busy=false; send(w,WM_SETREDRAW,TRUE); }
+        if(!v.redrawPending) try { update(v); } catch (...) { v.busy=false; send(w,WM_SETREDRAW,TRUE); }
         return 0;
     }
     if(msg==WM_NCDESTROY) {
         clearVisuals(v); if(v.tooltip) DestroyWindow(v.tooltip); v.tooltip=nullptr;
-        KillTimer(w,v.timer); RemoveWindowSubclass(w,subclass,id); v.window=nullptr;
+        KillTimer(w,v.timer);if(v.redrawTimer) KillTimer(w,v.redrawTimer);
+        v.redrawTimer=0;v.redrawPending=false;
+        RemoveWindowSubclass(w,subclass,id); v.window=nullptr;
     }
     if(enabled && (msg==WM_LBUTTONUP || (msg==WM_MOUSEMOVE && (a&MK_LBUTTON)) ||
         (msg==WM_KEYUP && (a==VK_SHIFT || a==VK_LEFT || a==VK_RIGHT || a==VK_UP || a==VK_DOWN || a==VK_HOME || a==VK_END)))) {
@@ -406,6 +496,7 @@ static void loadSettings() {
     cssFolding=GetPrivateProfileIntW(L"Settings",L"CssFolding",1,settingsPath.c_str())!=0;
     markdownFolding=GetPrivateProfileIntW(L"Settings",L"MarkdownFolding",0,settingsPath.c_str())!=0;
     markdownBlocks=GetPrivateProfileIntW(L"Settings",L"MarkdownBlocks",0,settingsPath.c_str())!=0;
+    textFolding=GetPrivateProfileIntW(L"Settings",L"TextFolding",0,settingsPath.c_str())!=0;
     customLineSpacing=GetPrivateProfileIntW(L"Settings",L"CustomLineSpacing",0,settingsPath.c_str())!=0;
     extraAscent=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Settings",L"ExtraAscent",0,settingsPath.c_str())),0,20);
     extraDescent=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Settings",L"ExtraDescent",0,settingsPath.c_str())),0,20);
@@ -421,6 +512,7 @@ static bool saveSettings() {
         saved=(WritePrivateProfileStringW(L"Settings",L"CssFolding",cssFolding?L"1":L"0",settingsPath.c_str())!=0) && saved;
         saved=(WritePrivateProfileStringW(L"Settings",L"MarkdownFolding",markdownFolding?L"1":L"0",settingsPath.c_str())!=0) && saved;
         saved=(WritePrivateProfileStringW(L"Settings",L"MarkdownBlocks",markdownBlocks?L"1":L"0",settingsPath.c_str())!=0) && saved;
+        saved=(WritePrivateProfileStringW(L"Settings",L"TextFolding",textFolding?L"1":L"0",settingsPath.c_str())!=0) && saved;
         saved=(WritePrivateProfileStringW(L"Settings",L"CustomLineSpacing",customLineSpacing?L"1":L"0",settingsPath.c_str())!=0) && saved;
         saved=(WritePrivateProfileStringW(L"Settings",L"ExtraAscent",std::to_wstring(extraAscent).c_str(),settingsPath.c_str())!=0) && saved;
         saved=(WritePrivateProfileStringW(L"Settings",L"ExtraDescent",std::to_wstring(extraDescent).c_str(),settingsPath.c_str())!=0) && saved;
@@ -448,18 +540,27 @@ __declspec(dllexport) BOOL isUnicode() { return TRUE; }
 __declspec(dllexport) const wchar_t* getName() { return L"NppFoldTail"; }
 __declspec(dllexport) void setInfo(NppData data) { npp=data; }
 __declspec(dllexport) FuncItem* getFuncsArray(int* n) { *n=static_cast<int>(sizeof(commands)/sizeof(commands[0])); return commands; }
-// Only the common notification header is read; full SCNotification is not needed.
 __declspec(dllexport) void beNotified(NMHDR* notification) {
     if(!notification) return;
-    if(notification->code==2008 && !applyingCss) { // SCN_MODIFIED prefix from Scintilla.h.
-        struct Modification {NMHDR header;LRESULT position;int ch,modifiers,modificationType;};
-        const auto change=reinterpret_cast<const Modification*>(notification);
+    if(notification->code==sciNotify::Modified && !applyingCss) {
+        const auto change=reinterpret_cast<const ScintillaNotification*>(notification);
         if(change->modificationType&0xf) { // text, styles or native fold levels changed
-            for(const auto& view:views) if(view.window==notification->hwndFrom) {
+            for(auto& view:views) if(view.window==notification->hwndFrom) {
                 const auto doc=send(view.window,sci::GetDocPointer);
                 cssDocuments[doc].dirty=true;
                 auto md=markdownDocuments.find(view.markdownBuffer);
                 if(md!=markdownDocuments.end() && view.markdownDoc==doc) md->second.dirty=true;
+                // SC_MOD_CHANGEFOLD: defer repaint until the fold operation settles.
+                if(change->modificationType&sciNotify::ChangeFold) schedulePreviewRedraw(view);
+                break;
+            }
+        }
+    }
+    if(notification->code==sciNotify::UpdateUI) {
+        const auto update=reinterpret_cast<const ScintillaNotification*>(notification);
+        if(update->updated&(sciNotify::UpdateVScroll|sciNotify::UpdateHScroll)) {
+            for(auto& view:views) if(view.window==notification->hwndFrom) {
+                schedulePreviewRedraw(view);
                 break;
             }
         }
@@ -481,6 +582,7 @@ __declspec(dllexport) void beNotified(NMHDR* notification) {
             refreshCssFolds(v.window);
             clearVisuals(v); if(v.tooltip) DestroyWindow(v.tooltip);v.tooltip=nullptr;
             KillTimer(v.window,v.timer);
+            if(v.redrawTimer) KillTimer(v.window,v.redrawTimer);
             if(v.addedClipChildren) SetWindowLongPtr(v.window,GWL_STYLE,GetWindowLongPtr(v.window,GWL_STYLE)&~static_cast<LONG_PTR>(WS_CLIPCHILDREN));
             RemoveWindowSubclass(v.window,subclass,0x46544149);
         }
