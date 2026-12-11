@@ -2,58 +2,90 @@
 #include <string>
 #include <cctype>
 #include <vector>
+#include <cstdint>
 
 namespace foldtail {
 // Internal contexts for JavaScript styled by the HTML lexer, not lexer IDs.
 inline constexpr int htmlJavaScript=-1,htmlAspJavaScript=-2;
 inline constexpr int htmlCss=-3;
-// Lexilla lexer IDs and comment style IDs (SciLexer.h).
-inline bool supported(int lexer) {
-    return lexer == htmlCss || lexer == htmlJavaScript || lexer == htmlAspJavaScript ||
-        lexer == 2 || lexer == 3 || lexer == 35 || lexer == 38 || lexer == 6 || lexer == 4 ||
-        lexer == 5 || lexer == 48 || lexer == 69 || lexer == 86 || lexer == 88 || lexer == 111 || lexer == 120;
+inline constexpr int userDefined=152; // SCLEX_USER in the Notepad++ / Lexilla build.
+inline constexpr int userFolderCode1Style=13;
+namespace lexerId {
+inline constexpr int python=2,cpp=3,cppNoCase=35,html=4,xml=5,perl=6;
+inline constexpr int css=38,yaml=48,php=69,r=86,powerShell=88,rust=111,json=120;
 }
-inline bool comment(int lexer, int style) {
-    if (lexer == htmlCss) return style == 9;
-    if (lexer == htmlJavaScript) return style >= 42 && style <= 44;
-    if (lexer == htmlAspJavaScript) return style >= 57 && style <= 59;
-    if (lexer == 2) return style == 1 || style == 12;
-    if (lexer == 48) return style == 1; // YAML # comments, excluding scalar text.
-    if (lexer == 4 || lexer == 5) return style == 9;
-    if (lexer == 3 || lexer == 35)
-        return style == 1 || style == 2 || style == 3 || style == 15 || style == 17 || style == 18;
-    if (lexer == 38) return style == 9;
-    if (lexer == 6) return style == 2 || style == 3;
-    if (lexer == 120) return style == 6 || style == 7;
-    if (lexer == 69) return style == 124 || style == 125;
-    if (lexer == 86) return style == 1;
-    if (lexer == 88) return style == 1 || style == 13 || style == 16;
-    if (lexer == 111) return style >= 1 && style <= 4;
-    return false;
+// Keep lexer-specific styles and folding traits in one profile. This prevents
+// adding a lexer to the supported list while forgetting its comment/operator
+// styles or its indentation-folding behavior.
+struct StyleSet {
+    std::uint64_t low{},high{};
+    constexpr bool contains(int style) const {
+        return style>=0 && style<128 && (style<64 ? (low&(std::uint64_t{1}<<style))!=0 :
+            (high&(std::uint64_t{1}<<(style-64)))!=0);
+    }
+};
+template<int... Styles> constexpr StyleSet styleSet() {
+    StyleSet result{};
+    ((Styles<64 ? result.low|=(std::uint64_t{1}<<Styles) :
+        result.high|=(std::uint64_t{1}<<(Styles-64))),...);
+    return result;
+}
+struct LexerProfile {
+    int lexer,operatorStyle,lineCommentStyle;
+    bool indentationBased,squareArrayClose;
+    StyleSet comments,blockComments;
+};
+inline constexpr LexerProfile lexerProfiles[]={
+    {htmlCss,5,9,false,false,styleSet<9>(),styleSet<9>()},
+    {htmlAspJavaScript,65,58,false,false,styleSet<57,58,59>(),styleSet<57,59>()},
+    {htmlJavaScript,50,43,false,false,styleSet<42,43,44>(),styleSet<42,44>()},
+    {lexerId::python,10,1,true,false,styleSet<1,12>(),styleSet<>()},
+    {lexerId::cpp,10,2,false,false,styleSet<1,2,3,15,17,18>(),styleSet<1,3,17,18>()},
+    {lexerId::html,10,9,false,false,styleSet<9>(),styleSet<>()},
+    {lexerId::xml,10,9,false,false,styleSet<9>(),styleSet<>()},
+    {lexerId::perl,10,2,false,false,styleSet<2,3>(),styleSet<>()},
+    {lexerId::cppNoCase,10,2,false,false,styleSet<1,2,3,15,17,18>(),styleSet<1,3,17,18>()},
+    {lexerId::css,5,9,false,false,styleSet<9>(),styleSet<9>()},
+    {lexerId::yaml,10,1,true,false,styleSet<1>(),styleSet<>()},
+    {lexerId::php,127,125,false,false,styleSet<124,125>(),styleSet<124>()},
+    {lexerId::r,8,1,false,false,styleSet<1>(),styleSet<>()},
+    {lexerId::powerShell,6,1,false,false,styleSet<1,13,16>(),styleSet<>()},
+    {lexerId::rust,16,2,false,false,styleSet<1,2,3,4>(),styleSet<1,3>()},
+    {lexerId::json,8,6,false,true,styleSet<6,7>(),styleSet<>()},
+    {userDefined,userFolderCode1Style,2,false,false,styleSet<1,2>(),styleSet<1>()},
+};
+inline constexpr const LexerProfile* profile(int lexer) {
+    // Profiles are sorted by lexer ID so frequent per-character style checks
+    // remain logarithmic instead of scanning the whole language list.
+    size_t first=0,last=sizeof(lexerProfiles)/sizeof(lexerProfiles[0]);
+    while(first<last) {
+        const auto middle=first+(last-first)/2;
+        if(lexerProfiles[middle].lexer<lexer) first=middle+1;
+        else last=middle;
+    }
+    return first<sizeof(lexerProfiles)/sizeof(lexerProfiles[0]) && lexerProfiles[first].lexer==lexer?
+        &lexerProfiles[first]:nullptr;
+}
+inline bool supported(int lexer) {return profile(lexer)!=nullptr;}
+inline bool comment(int lexer,int style) {
+    const auto* rules=profile(lexer);
+    return rules && rules->comments.contains(style);
 }
 inline int operatorStyle(int lexer) {
-    if(lexer==htmlCss) return 5;
-    if(lexer==htmlJavaScript) return 50; // SCE_HJ_SYMBOLS
-    if(lexer==htmlAspJavaScript) return 65; // SCE_HJA_SYMBOLS
-    return lexer==69?127:lexer==111?16:lexer==88?6:(lexer==120 || lexer==86)?8:lexer==38?5:10;
+    const auto* rules=profile(lexer);
+    return rules?rules->operatorStyle:10;
 }
 inline int singleLineCommentStyle(int lexer) {
-    if(lexer==htmlCss) return 9; // Use HTML's comment colour for embedded CSS comments.
-    if(lexer==htmlJavaScript) return 43;
-    if(lexer==htmlAspJavaScript) return 58;
-    if(lexer==3 || lexer==35 || lexer==6 || lexer==111) return 2;
-    if(lexer==69) return 125;
-    if(lexer==4 || lexer==5 || lexer==38) return 9;
-    if(lexer==120) return 6;
-    return 1; // Python, YAML, PowerShell and R.
+    const auto* rules=profile(lexer);
+    return rules?rules->lineCommentStyle:1;
 }
 inline bool blockComment(int lexer,int style) {
-    return (lexer==htmlCss && style==9) ||
-        (lexer==htmlJavaScript && (style==42 || style==44)) ||
-        (lexer==htmlAspJavaScript && (style==57 || style==59)) ||
-        ((lexer==3 || lexer==35) && (style==1 || style==3 || style==17 || style==18)) ||
-        (lexer==38 && style==9) || (lexer==69 && style==124) ||
-        (lexer==111 && (style==1 || style==3));
+    const auto* rules=profile(lexer);
+    return rules && rules->blockComments.contains(style);
+}
+inline bool indentationBased(int lexer) {
+    const auto* rules=profile(lexer);
+    return rules && rules->indentationBased;
 }
 struct HtmlStart { size_t end=std::string::npos; std::string name; };
 inline bool htmlNameChar(unsigned char c) {return std::isalnum(c) || c=='-' || c==':' || c=='_';}
@@ -100,15 +132,16 @@ template<class StyleAt> std::string htmlTail(const std::string& text,const std::
 }
 template<class StyleAt>
 std::string tail(const std::string& text, int lexer, StyleAt styleAt) {
-    if (!supported(lexer)) return "";
+    const auto* rules=profile(lexer);
+    if (!rules) return "";
     std::string out;
     size_t brace=std::string::npos;
     for (size_t i = 0; i < text.size(); ++i) {
         const auto style=styleAt(i);
-        if (comment(lexer, style)) continue;
+        if (rules->comments.contains(style)) continue;
         // Only syntax operators count: braces inside strings are not block endings.
-        const bool op=style==operatorStyle(lexer);
-        if (brace==std::string::npos && (text[i]=='}' || (lexer==120 && text[i]==']')) && op) brace=out.size();
+        const bool op=style==rules->operatorStyle;
+        if (brace==std::string::npos && (text[i]=='}' || (rules->squareArrayClose && text[i]==']')) && op) brace=out.size();
         out += text[i];
     }
     const auto start = brace!=std::string::npos ? brace : out.find_first_not_of(" \t\r\n");

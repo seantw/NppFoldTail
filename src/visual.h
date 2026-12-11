@@ -50,6 +50,21 @@ static HFONT visualFont(HWND w,int style,HDC dc) {
         name.empty()?L"Consolas":name.c_str());
 }
 static bool sameRect(const RECT& a,const RECT& b) {return EqualRect(&a,&b)!=FALSE;}
+static bool hasVisibleUdlBraceFold(HWND w) {
+    const auto first=send(w,sci::GetFirstVisibleLine);
+    const auto count=std::min<LRESULT>(send(w,sci::LinesOnScreen)+2,2000);
+    const auto total=send(w,sci::GetLineCount);
+    for(LRESULT i=0;i<count;++i) {
+        const auto line=send(w,sci::DocLineFromVisible,first+i);
+        if(line<0 || line>=total) break;
+        if(!(send(w,sci::GetFoldLevel,line)&sci::FoldHeader)) continue;
+        const auto text=readLine(w,line);
+        const auto pos=send(w,sci::PositionFromLine,line);
+        for(size_t j=0;j<text.size();++j)
+            if(text[j]=='{' && send(w,sci::GetStyleAt,pos+j)==foldtail::userFolderCode1Style) return true;
+    }
+    return false;
+}
 static LRESULT hit(const View& v,int x,int y) {
     POINT p{x,y};
     for(const auto& entry:v.visuals) if(entry.second.visible && PtInRect(&entry.second.dots,p)) return entry.first;
@@ -145,7 +160,9 @@ static void update(View& v,bool includeHidden=false) {
     if(v.busy || applyingCss) return;
     const auto document=send(v.window,sci::GetDocPointer);
     if(document!=v.doc) cssDocuments[document].dirty=true;
-    refreshMarkdownFolds(v);
+    const auto currentLexer=static_cast<int>(send(v.window,sci::GetLexer));
+    v.udlBraceActive=currentLexer==foldtail::userDefined && hasVisibleUdlBraceFold(v.window);
+    refreshCustomFolds(v);
     refreshCssFolds(v.window);
     if(!applyPresentation(v)) {
         if(!v.visuals.empty()) {clearVisuals(v);InvalidateRect(v.window,nullptr,FALSE);}
@@ -165,11 +182,11 @@ static void update(View& v,bool includeHidden=false) {
     const auto total=send(w,sci::GetLineCount);
     const auto lexer=static_cast<int>(send(w,sci::GetLexer));
     const auto cp=static_cast<UINT>(send(w,2137)); // SCI_GETCODEPAGE
-    const bool indentFold=v.markdownActive;
-    if(indentFold || foldtail::supported(lexer)) for(LRESULT i=0;i<count;++i) {
+    const bool indentFold=v.customFoldsActive;
+    if(indentFold || supportsPreview(v,lexer)) for(LRESULT i=0;i<count;++i) {
         const auto line=send(w,sci::DocLineFromVisible,first+i);
         if(line<0 || line>=total) break;
-        if(next.count(line) || !(send(w,sci::GetFoldLevel,line)&0x2000) || send(w,sci::GetFoldExpanded,line)) continue;
+        if(next.count(line) || !(send(w,sci::GetFoldLevel,line)&sci::FoldHeader) || send(w,sci::GetFoldExpanded,line)) continue;
         // A paint overlay cannot remove the extra display rows of a wrapped header.
         if(send(w,2235,line)>1) continue; // SCI_WRAPCOUNT
         const auto firstText=readLine(w,line);
@@ -186,13 +203,13 @@ static void update(View& v,bool includeHidden=false) {
         const bool cssCode=firstNonSpace!=std::string::npos && syntaxStyle(w,pos+firstNonSpace,foldtail::htmlCss)!=0;
         const auto codeLexer=cssCode?foldtail::htmlCss:phpCode?69:jsCode?foldtail::htmlJavaScript:
             aspJsCode?foldtail::htmlAspJavaScript:lexer;
-        const bool isIndentBased=indentFold || lexer==2 || lexer==48; // No closing suffix.
+        const bool isIndentBased=indentFold || foldtail::indentationBased(codeLexer); // No closing suffix.
         const bool isHtml=(lexer==4 || lexer==5) && !phpCode && !jsCode && !aspJsCode && !cssCode;
         const auto html=isHtml?htmlInfo(w,line,last,firstText,lexer==5):HtmlInfo{};
         if(isHtml && html.cut<0) continue;
         const auto commentPos=isHtml || isIndentBased?-1:commentCut(w,line,last,firstText,codeLexer);
         auto cut=isIndentBased?send(w,2136,line):isHtml?html.cut:commentPos>=0?commentPos:headerCut(w,line,last,firstText,codeLexer);
-        const auto tail=isIndentBased?TailInfo{"",readLine(w,last)}:commentPos>=0 || isHtml?TailInfo{}:label(w,line,codeLexer);
+        const auto tail=isIndentBased?TailInfo{"",readLine(w,last)}:commentPos>=0 || isHtml?TailInfo{}:label(v,line,codeLexer);
         auto suffix=isHtml?html.suffix:commentPos>=0?std::string("*/"):tail.suffix;
         if(suffix.empty() && !isIndentBased) continue;
         const bool commentBlock=(indentFold && v.markdownFile) || commentPos>=0 || (isHtml && html.suffix=="-->");

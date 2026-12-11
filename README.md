@@ -38,6 +38,7 @@ def example(): …
 | JSON, JSON5 | Objects and arrays |
 | HTML, XML | Elements and comments, plus brace blocks and comments in embedded JavaScript; XML tag names are case-sensitive |
 | HTML `<style>` (also in PHP documents) | Adds folding for multiline CSS brace blocks and `/* */` comments, including nested rules |
+| User-defined languages, including SCSS | Beautifies native UDL brace folds; folding levels and ranges remain controlled by the UDL |
 | Python, YAML (.yml/.yaml) | Ellipsis only, without a closing delimiter |
 | Plain text (.txt, opt-in) | Folds indented blocks using spaces, full-width spaces and tab stops; trailing blank lines stay visible |
 | Markdown (.md/.markdown, opt-in) | Heading sections and optional tables, code fences, outermost lists and link reference definitions, with a vertical ellipsis (`⋮`) |
@@ -48,10 +49,10 @@ Requires Windows and Notepad++ x64. x86 and ARM64 builds are not provided.
 
 Manually tested with Notepad++ v8.9.8.1 (64-bit). Compatibility with other versions has not been verified.
 
-1. Download `NppFoldTail-0.13.0-x64.zip` from [Releases](https://github.com/seantw/NppFoldTail/releases).
+1. Download `NppFoldTail-0.14.0-x64.zip` from [Releases](https://github.com/seantw/NppFoldTail/releases).
 2. Close all Notepad++ windows.
 3. Extract the ZIP and place `NppFoldTail.dll` in `Notepad++/plugins/NppFoldTail/`.
-4. Restart Notepad++ and check **Plugins → NppFoldTail → About NppFoldTail** for version **0.13.0**.
+4. Restart Notepad++ and check **Plugins → NppFoldTail → About NppFoldTail** for version **0.14.0**.
 
 ## Options
 
@@ -114,17 +115,21 @@ GitHub Actions also compiles x64 and x86 builds. Releases may use either a local
 - Synthetic preview text cannot be edited directly.
 - Embedded CSS folds are rebuilt after text or lexer changes, not while scrolling. Strings and URLs are excluded from brace/comment matching. Only complete multiline pairs create new folds; disabling the plugin restores native folding. CSS colours remain those provided by Notepad++'s HTML mode.
 
-## Changes in 0.12.0
+## Changes in 0.14.0
 
-- Adds a separate Markdown block folding option for tables, fenced code, outermost lists and consecutive link reference definitions.
-- Supports code fences without a language name and list continuation lines after two-space hard breaks.
-- Lets Markdown blocks fold independently or together with their parent heading.
+- Adds folding previews for native UDL brace folds, including SCSS. UDL continues to control fold levels and ranges.
 
 ## Changes in 0.13.0
 
 - Adds an optional setting for indentation-based folding in `.txt` files and Notepad++'s Normal text mode. Spaces, full-width spaces and tabs determine indentation depth, with tabs following the document's tab width.
 - Keeps trailing blank or whitespace-only lines visible after Markdown and indentation-based folds.
 - Restores synthetic fold previews shortly after scrolling or changing fold state, without requiring an editor click.
+
+## Changes in 0.12.0
+
+- Adds a separate Markdown block folding option for tables, fenced code, outermost lists and consecutive link reference definitions.
+- Supports code fences without a language name and list continuation lines after two-space hard breaks.
+- Lets Markdown blocks fold independently or together with their parent heading.
 
 ## Changes in 0.11.0
 

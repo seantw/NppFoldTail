@@ -1,11 +1,11 @@
 #pragma once
-struct MarkdownDocument {
+struct CustomFoldDocument {
     LRESULT doc{};
     bool dirty=true,active=false;
     unsigned options=0;
     std::vector<std::pair<LRESULT,int>> foldHeaders;
 };
-static std::map<LRESULT,MarkdownDocument> markdownDocuments;
+static std::map<LRESULT,CustomFoldDocument> customFoldDocuments;
 
 static size_t foldWhitespaceBytes(std::string_view text,size_t position) {
     if(position>=text.size()) return 0;
@@ -50,26 +50,26 @@ static void preserveTrailingBlankLines(const std::vector<std::string>& lines,std
     }
 }
 
-static void identifyFoldableFile(View& v,LRESULT doc) {
+static void identifyCustomFoldFile(View& v,LRESULT doc) {
     const auto now=GetTickCount64();
-    if(v.markdownDoc==doc && now-v.markdownPathChecked<250) return;
+    if(v.pathDocument==doc && now-v.pathCheckedAt<250) return;
     constexpr UINT nppMessage=WM_USER+1000;
     const int pane=v.window==npp.second?1:0;
     const auto index=send(npp.npp,nppMessage+23,0,pane);
     if(index<0) {
-        if(v.markdownDoc!=doc) {v.markdownBuffer=0;v.markdownFile=false;v.textFile=false;}
+        if(v.pathDocument!=doc) {v.customFoldBuffer=0;v.markdownFile=false;v.textFile=false;}
         return; // Keep cached identity for a temporarily hidden view.
     }
-    v.markdownDoc=doc;
-    v.markdownPathChecked=now;
-    v.markdownBuffer=send(npp.npp,nppMessage+59,index,pane);
+    v.pathDocument=doc;
+    v.pathCheckedAt=now;
+    v.customFoldBuffer=send(npp.npp,nppMessage+59,index,pane);
     v.markdownFile=false;
     v.textFile=false;
-    if(!v.markdownBuffer) return;
-    const auto length=send(npp.npp,nppMessage+58,v.markdownBuffer);
+    if(!v.customFoldBuffer) return;
+    const auto length=send(npp.npp,nppMessage+58,v.customFoldBuffer);
     if(length<=0 || length>32767) return;
     std::wstring path(static_cast<size_t>(length)+1,L'\0');
-    if(send(npp.npp,nppMessage+58,v.markdownBuffer,reinterpret_cast<LPARAM>(path.data()))<0) return;
+    if(send(npp.npp,nppMessage+58,v.customFoldBuffer,reinterpret_cast<LPARAM>(path.data()))<0) return;
     path.resize(static_cast<size_t>(length));
     const auto dot=path.find_last_of(L".\\/");
     if(dot!=std::wstring::npos) {
@@ -187,7 +187,7 @@ static void markdownLevels(const std::vector<std::string>& lines,std::vector<int
         const auto heading=scanner.heading(text);
         if(heading && markdownFolding) {
             while(!headings.empty() && headings.back()>=heading) headings.pop_back();
-            levels[i++]=(0x400+static_cast<int>(headings.size()))|0x2000;
+            levels[i++]=(0x400+static_cast<int>(headings.size()))|sci::FoldHeader;
             headings.push_back(heading);
             continue;
         }
@@ -233,7 +233,7 @@ static void markdownLevels(const std::vector<std::string>& lines,std::vector<int
             }
         }
         if(end>i) {
-            levels[i]|=0x2000;
+            levels[i]|=sci::FoldHeader;
             for(size_t j=i+1;j<=end;++j) levels[j]=level+1;
         }
         i=end+1;
@@ -284,33 +284,33 @@ static void indentedTextLevels(const std::vector<std::string>& lines,std::vector
         levels[line]=level;
         const auto nextLine=nextContent[line];
         if(nextLine<count && indentation[nextLine]>indentation[line]) {
-            levels[line]|=0x2000;
+            levels[line]|=sci::FoldHeader;
             headers.push_back(indentation[line]);
         }
     }
     preserveTrailingBlankLines(lines,levels);
 }
 
-static void refreshMarkdownFolds(View& v) {
+static void refreshCustomFolds(View& v) {
     const auto w=v.window;
     const auto doc=send(w,sci::GetDocPointer);
-    identifyFoldableFile(v,doc);
+    identifyCustomFoldFile(v,doc);
     const auto lexer=static_cast<int>(send(w,sci::GetLexer));
     const unsigned options=(markdownFolding?1U:0U)|(markdownBlocks?2U:0U)|(textFolding?4U:0U);
     const bool plainTextLexer=lexer==1; // SCLEX_NULL, used by Notepad++'s Normal text file mode.
     const bool textFile=textFolding && (v.textFile || (plainTextLexer && !v.markdownFile)) &&
-        !foldtail::supported(lexer);
-    const bool markdownFile=v.markdownFile && (markdownFolding || markdownBlocks) && !foldtail::supported(lexer);
+        !supportsPreview(v,lexer);
+    const bool markdownFile=v.markdownFile && (markdownFolding || markdownBlocks) && !supportsPreview(v,lexer);
     const bool active=enabled && (textFile || markdownFile);
-    v.markdownActive=active;
+    v.customFoldsActive=active;
     // Preserve the host's margin settings for lexers with native folding.
     const bool customFoldMargin=enabled && (textFile || markdownFile);
     updateTextFoldMargin(v,customFoldMargin);
-    if(!v.markdownBuffer) return;
-    auto it=markdownDocuments.find(v.markdownBuffer);
-    if(it==markdownDocuments.end()) {
+    if(!v.customFoldBuffer) return;
+    auto it=customFoldDocuments.find(v.customFoldBuffer);
+    if(it==customFoldDocuments.end()) {
         if(!active) return;
-        it=markdownDocuments.emplace(v.markdownBuffer,MarkdownDocument{}).first;
+        it=customFoldDocuments.emplace(v.customFoldBuffer,CustomFoldDocument{}).first;
     }
     auto& saved=it->second;
     if(saved.doc!=doc) saved={doc,true,false,0,{}};
@@ -344,7 +344,7 @@ static void refreshMarkdownFolds(View& v) {
             if(textFile) continue;
             const auto current=levels[line]&0xfff;
             const auto next=line+1<count?levels[line+1]&0xfff:current;
-            if(next<=current) levels[line]&=~0x2000;
+            if(next<=current) levels[line]&=~sci::FoldHeader;
             levels[line]|=next<<16;
         }
     }
@@ -360,7 +360,7 @@ static void refreshMarkdownFolds(View& v) {
             const auto top=send(view.window,sci::DocLineFromVisible,first);
             Pane pane{view.window,top,first-send(view.window,2220,top),{}};
             if(active) for(LRESULT line=0;line<count;++line)
-                if((send(w,sci::GetFoldLevel,line)&0x2000) && !send(view.window,sci::GetFoldExpanded,line))
+                if((send(w,sci::GetFoldLevel,line)&sci::FoldHeader) && !send(view.window,sci::GetFoldExpanded,line))
                     pane.collapsed.push_back(line);
             panes.push_back(std::move(pane));
         }
@@ -372,7 +372,7 @@ static void refreshMarkdownFolds(View& v) {
         if(!active) send(w,4003,0,-1); // Let the original lexer restore its folds.
         for(const auto& pane:panes) {
             for(auto line=pane.collapsed.rbegin();line!=pane.collapsed.rend();++line)
-                if(levels[*line]&0x2000) send(pane.window,2237,*line,0);
+                if(levels[*line]&sci::FoldHeader) send(pane.window,2237,*line,0);
             const auto top=send(pane.window,2220,pane.top);
             if(top>=0) send(pane.window,2613,top+pane.offset);
         }
@@ -380,7 +380,7 @@ static void refreshMarkdownFolds(View& v) {
     saved.active=active;saved.dirty=false;saved.options=options;
     saved.foldHeaders.clear();
     if(active) for(LRESULT line=0;line<count;++line)
-        if(levels[line]&0x2000) saved.foldHeaders.emplace_back(line,levels[line]);
+        if(levels[line]&sci::FoldHeader) saved.foldHeaders.emplace_back(line,levels[line]);
     // NPP can reset the Normal Text margin while processing fold changes.
     updateTextFoldMargin(v,customFoldMargin);
 }

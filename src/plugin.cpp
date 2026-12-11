@@ -50,7 +50,8 @@ enum : UINT {
     SetMarginMaskN=2244, GetMarginMaskN=2245,
     GetFirstVisibleLine=2152, LinesOnScreen=2370, DocLineFromVisible=2221,
     ToggleFoldShowText=2700, FoldDisplayTextSetStyle=2701,
-    FoldDisplayTextGetStyle=2707, GetDocPointer=2357
+    FoldDisplayTextGetStyle=2707, GetDocPointer=2357,
+    FoldHeader=0x2000
 };
 }
 static NppData npp{};
@@ -98,10 +99,10 @@ struct View {
     bool presentationActive{};
     bool settingFoldFlags{};
     bool addedClipChildren{};
-    bool markdownFile{},textFile{},markdownActive{};
+    bool markdownFile{},textFile{},udlBraceActive{},customFoldsActive{};
     bool redrawPending{};
-    LRESULT markdownDoc{},markdownBuffer{};
-    ULONGLONG markdownPathChecked{};
+    LRESULT pathDocument{},customFoldBuffer{};
+    ULONGLONG pathCheckedAt{};
     bool textFoldMarginCaptured{};
     LRESULT originalTextFoldMarginWidth{};
     LRESULT originalTextFoldMarginMask{};
@@ -116,8 +117,15 @@ struct View {
     LRESULT pressed=-1;
 };
 static View views[2];
+static bool supportsPreview(const View& v,int lexer) {
+    return lexer==foldtail::userDefined ? v.udlBraceActive : foldtail::supported(lexer);
+}
 static LRESULT send(HWND w, UINT m, WPARAM a=0, LPARAM b=0) {
     return SendMessage(w,m,a,b);
+}
+static bool presentationEnabled(const View& v) {
+    const auto lexer=static_cast<int>(send(v.window,sci::GetLexer));
+    return enabled && (v.customFoldsActive || supportsPreview(v,lexer));
 }
 static int textFoldMarginWidth(HWND w) {
     using GetDpiForWindowFn=UINT (WINAPI*)(HWND);
@@ -189,7 +197,7 @@ static void restoreLines(View& v) {
 }
 static bool applyPresentation(View& v) {
     applyLineSpacing(v);
-    const bool active=enabled && (v.markdownActive || foldtail::supported(static_cast<int>(send(v.window,sci::GetLexer))));
+    const bool active=presentationEnabled(v);
     if(active!=v.presentationActive) {
         send(v.window,sci::FoldDisplayTextSetStyle,active?0:v.originalStyle);
         v.settingFoldFlags=true;
@@ -212,8 +220,9 @@ static std::string readLine(HWND w, LRESULT line) {
 #include "css.h"
 #include "markdown.h"
 struct TailInfo { std::string suffix, raw; LRESULT line=-1; };
-static TailInfo label(HWND w, LRESULT header,int lexer) {
-    if (!foldtail::supported(lexer)) return {};
+static TailInfo label(View& v, LRESULT header,int lexer) {
+    const auto w=v.window;
+    if (!supportsPreview(v,lexer)) return {};
     auto last=send(w,sci::GetLastChild,header,-1);
     // Stay strictly inside the hidden range: do not duplicate visible closing lines.
     for (auto line=last; line>header && line>=last-8; --line) {
@@ -400,7 +409,7 @@ static LRESULT CALLBACK subclass(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,D
     }
     if(msg==2233) { // SCI_SETFOLDFLAGS: remember host updates, suppress fold lines.
         if(!v.settingFoldFlags) v.originalFoldFlags=a;
-        if(enabled && (v.markdownActive || foldtail::supported(static_cast<int>(send(w,sci::GetLexer))))) a=0;
+        if(presentationEnabled(v)) a=0;
     }
     if(msg==WM_TIMER && a==v.redrawTimer) {
         KillTimer(w,v.redrawTimer);v.redrawTimer=0;
@@ -548,8 +557,8 @@ __declspec(dllexport) void beNotified(NMHDR* notification) {
             for(auto& view:views) if(view.window==notification->hwndFrom) {
                 const auto doc=send(view.window,sci::GetDocPointer);
                 cssDocuments[doc].dirty=true;
-                auto md=markdownDocuments.find(view.markdownBuffer);
-                if(md!=markdownDocuments.end() && view.markdownDoc==doc) md->second.dirty=true;
+                auto custom=customFoldDocuments.find(view.customFoldBuffer);
+                if(custom!=customFoldDocuments.end() && view.pathDocument==doc) custom->second.dirty=true;
                 // SC_MOD_CHANGEFOLD: defer repaint until the fold operation settles.
                 if(change->modificationType&sciNotify::ChangeFold) schedulePreviewRedraw(view);
                 break;
@@ -565,20 +574,20 @@ __declspec(dllexport) void beNotified(NMHDR* notification) {
             }
         }
     }
-    if(notification->code==1005) markdownDocuments.erase(notification->idFrom); // NPPN_FILECLOSED
+    if(notification->code==1005) customFoldDocuments.erase(notification->idFrom); // NPPN_FILECLOSED
     if(notification->code==1004 || notification->code==1010 || notification->code==1011) {
         // File opened, buffer activated or language changed: refresh after the
         // host finishes initializing the buffer, in the normal update loop.
-        for(auto& view:views) view.markdownPathChecked=0;
-        const auto md=markdownDocuments.find(notification->idFrom);
-        if(md!=markdownDocuments.end()) md->second.dirty=true;
+        for(auto& view:views) view.pathCheckedAt=0;
+        const auto custom=customFoldDocuments.find(notification->idFrom);
+        if(custom!=customFoldDocuments.end()) custom->second.dirty=true;
     }
     if(notification->code==1001) {loadSettings();start();} // NPPN_READY
     if(notification->code==1009) { // NPPN_SHUTDOWN
         enabled=false;
         for(auto& v:views) if(IsWindow(v.window)) {
             applyLineSpacing(v);
-            refreshMarkdownFolds(v);
+            refreshCustomFolds(v);
             refreshCssFolds(v.window);
             clearVisuals(v); if(v.tooltip) DestroyWindow(v.tooltip);v.tooltip=nullptr;
             KillTimer(v.window,v.timer);

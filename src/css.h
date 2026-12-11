@@ -36,7 +36,7 @@ static void refreshCssFolds(HWND w) {
     const auto topOffset=firstVisible-send(w,2220,topLine);
     std::vector<LRESULT> collapsed;
     for(LRESULT line=0;line<lines;++line)
-        if((send(w,sci::GetFoldLevel,line)&0x2000) && !send(w,sci::GetFoldExpanded,line))
+        if((send(w,sci::GetFoldLevel,line)&sci::FoldHeader) && !send(w,sci::GetFoldExpanded,line))
             collapsed.push_back(line);
     // Rebuild from the host lexer, so previous CSS depths cannot accumulate.
     send(w,2662,1); // SCI_FOLDALL, EXPAND
@@ -138,7 +138,7 @@ static void refreshCssFolds(HWND w) {
                 const auto nativeNext=(original>>16)&0xfff;
                 const auto following=std::min<unsigned int>(0xfff,(nativeNext?nativeNext:(original&0xfff))+after);
                 auto level=(original&0xf000f000U)|current|(following<<16);
-                if(opens[index]) level|=0x2000;
+                if(opens[index]) level|=sci::FoldHeader;
                 send(w,2222,line,level); // SCI_SETFOLDLEVEL
             }
             depth=after;
@@ -147,7 +147,7 @@ static void refreshCssFolds(HWND w) {
     next.dirty=false;saved=std::move(next);
     // Restore children first so nested collapsed states survive their parents.
     for(auto it=collapsed.rbegin();it!=collapsed.rend();++it)
-        if(send(w,sci::GetFoldLevel,*it)&0x2000) send(w,2237,*it,0); // SCI_FOLDLINE, CONTRACT
+        if(send(w,sci::GetFoldLevel,*it)&sci::FoldHeader) send(w,2237,*it,0); // SCI_FOLDLINE, CONTRACT
     const auto restoredTop=send(w,2220,topLine);
     if(restoredTop>=0) send(w,2613,restoredTop+topOffset); // SCI_SETFIRSTVISIBLELINE
 }
